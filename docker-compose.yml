@@ -1,0 +1,415 @@
+# ============================================================
+# OLTP + OLAP Stack with CDC Pipeline
+# ============================================================
+# Services:
+#   OLTP    : PostgreSQL (transactional database)
+#   CDC     : Debezium + Kafka (change data capture)
+#   OLAP    : ClickHouse (analytical database)
+#   ETL     : Airflow (batch ETL orchestration)
+#   BI      : Metabase (dashboarding)
+#   Admin   : pgAdmin, Kafka UI, ClickHouse UI
+# ============================================================
+
+networks:
+  oltp_net:
+    name: oltp_net
+  olap_net:
+    name: olap_net
+  kafka_net:
+    name: kafka_net
+  admin_net:
+    name: admin_net
+
+volumes:
+  postgres_data:
+  clickhouse_data:
+  zookeeper_data:
+  kafka_data:
+  airflow_logs:
+  airflow_plugins:
+  metabase_data:
+  pgadmin_data:
+
+# ============================================================
+# OLTP LAYER — PostgreSQL
+# ============================================================
+services:
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: oltp_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: oltp_db
+      POSTGRES_USER: oltp_user
+      POSTGRES_PASSWORD: oltp_pass123
+      # Enable logical replication for Debezium CDC
+      POSTGRES_HOST_AUTH_METHOD: md5
+    command:
+      - "postgres"
+      - "-c"
+      - "wal_level=logical"
+      - "-c"
+      - "max_wal_senders=4"
+      - "-c"
+      - "max_replication_slots=4"
+      - "-c"
+      - "shared_preload_libraries=pg_stat_statements"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "5433:5432"
+    networks:
+      - oltp_net
+      - kafka_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oltp_user -d oltp_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: oltp_pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@local.dev
+      PGADMIN_DEFAULT_PASSWORD: admin123
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    ports:
+      - "5050:80"
+    networks:
+      - oltp_net
+      - admin_net
+    depends_on:
+      postgres:
+        condition: service_started
+
+# ============================================================
+# MESSAGE BROKER LAYER — Zookeeper + Kafka
+# ============================================================
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: cdc_zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_LOG4J_ROOT_LOGLEVEL: WARN
+      KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+    networks:
+      - kafka_net
+    healthcheck:
+      # Lightweight TCP port check (tidak spawn JVM tiap interval)
+      test: ["CMD-SHELL", "timeout 5 bash -c 'exec 3<>/dev/tcp/localhost/2181' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: cdc_kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_started
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG4J_ROOT_LOGLEVEL: WARN
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    ports:
+      - "29092:29092"
+    networks:
+      - kafka_net
+    healthcheck:
+      # Lightweight TCP port check (tidak spawn JVM tiap interval)
+      test: ["CMD-SHELL", "timeout 5 bash -c 'exec 3<>/dev/tcp/localhost/9092' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 45s
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: cdc_kafka_ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_started
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: debezium
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://debezium:8083
+      JAVA_OPTS: "-Xmx300m"
+    ports:
+      - "8080:8080"
+    networks:
+      - kafka_net
+      - admin_net
+
+# ============================================================
+# CDC LAYER — Debezium Kafka Connect
+# ============================================================
+
+  debezium:
+    image: debezium/connect:2.6
+    container_name: cdc_debezium
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_started
+      postgres:
+        condition: service_started
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: debezium-group
+      CONFIG_STORAGE_TOPIC: debezium_configs
+      OFFSET_STORAGE_TOPIC: debezium_offsets
+      STATUS_STORAGE_TOPIC: debezium_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      HEAP_OPTS: "-Xms256m -Xmx512m"
+    ports:
+      - "8083:8083"
+    networks:
+      - kafka_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8083/connectors"]
+      interval: 30s
+      timeout: 10s
+      retries: 15
+      start_period: 90s
+
+  # Auto-register Debezium connector via REST API
+  debezium-init:
+    image: curlimages/curl:latest
+    container_name: cdc_debezium_init
+    depends_on:
+      debezium:
+        condition: service_started
+    networks:
+      - kafka_net
+    volumes:
+      - ./kafka/connect:/connectors:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo 'Waiting for Debezium REST API...'
+        until curl -sf http://debezium:8083/connectors >/dev/null 2>&1; do
+          echo '  ...debezium belum siap, retry 5s'
+          sleep 5
+        done
+        if curl -sf http://debezium:8083/connectors/postgres-oltp-connector >/dev/null 2>&1; then
+          echo 'Connector already registered, skipping.'
+        else
+          echo 'Registering Debezium PostgreSQL connector...'
+          curl -sf -X POST http://debezium:8083/connectors \
+            -H 'Content-Type: application/json' \
+            -d @/connectors/postgres-connector.json
+          echo 'Connector registered successfully!'
+        fi
+    restart: on-failure
+
+# ============================================================
+# OLAP LAYER — ClickHouse
+# ============================================================
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3-alpine
+    container_name: olap_clickhouse
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: olap_db
+      CLICKHOUSE_USER: olap_user
+      CLICKHOUSE_PASSWORD: olap_pass123
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/config:/etc/clickhouse-server/config.d:ro
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "8123:8123"   # HTTP interface
+      - "9000:9000"   # Native interface
+    networks:
+      - olap_net
+      - kafka_net
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      # /ping tidak butuh autentikasi dan jauh lebih ringan
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  clickhouse-ui:
+    image: ghcr.io/caioricciuti/ch-ui:latest
+    container_name: olap_clickhouse_ui
+    restart: unless-stopped
+    depends_on:
+      clickhouse:
+        condition: service_started
+    environment:
+      VITE_CLICKHOUSE_URL: http://localhost:8123
+      VITE_CLICKHOUSE_USER: olap_user
+      VITE_CLICKHOUSE_PASS: olap_pass123
+    ports:
+      - "5521:5521"
+    networks:
+      - olap_net
+      - admin_net
+
+# ============================================================
+# ETL/ORCHESTRATION LAYER — Apache Airflow
+# ============================================================
+
+  airflow-db:
+    image: postgres:16-alpine
+    container_name: etl_airflow_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow_pass123
+    networks:
+      - olap_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U airflow -d airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  airflow-init:
+    image: apache/airflow:2.9.0-python3.11
+    container_name: etl_airflow_init
+    depends_on:
+      airflow-db:
+        condition: service_started
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow_pass123@airflow-db/airflow
+      AIRFLOW__CORE__FERNET_KEY: "46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfdstg="
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin123
+    # Entrypoint image sudah meng-handle db migrate + user create via
+    # env _AIRFLOW_* di atas. Jangan duplikasi di command (2x lebih lambat).
+    command: version
+    networks:
+      - olap_net
+      - oltp_net
+
+  airflow-webserver:
+    image: apache/airflow:2.9.0-python3.11
+    container_name: etl_airflow_webserver
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow_pass123@airflow-db/airflow
+      AIRFLOW__CORE__FERNET_KEY: "46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfdstg="
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "my-secret-key-here"
+      # Connection strings untuk DAG
+      OLTP_CONN: postgresql://oltp_user:oltp_pass123@postgres:5432/oltp_db
+      OLAP_CONN: clickhouse://olap_user:olap_pass123@clickhouse:8123/olap_db
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - ./airflow/plugins:/opt/airflow/plugins:ro
+      - airflow_logs:/opt/airflow/logs
+    ports:
+      - "8081:8080"
+    command: webserver
+    networks:
+      - olap_net
+      - oltp_net
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  airflow-scheduler:
+    image: apache/airflow:2.9.0-python3.11
+    container_name: etl_airflow_scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-webserver:
+        condition: service_started
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow_pass123@airflow-db/airflow
+      AIRFLOW__CORE__FERNET_KEY: "46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfdstg="
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      OLTP_CONN: postgresql://oltp_user:oltp_pass123@postgres:5432/oltp_db
+      OLAP_CONN: clickhouse://olap_user:olap_pass123@clickhouse:8123/olap_db
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - ./airflow/plugins:/opt/airflow/plugins:ro
+      - airflow_logs:/opt/airflow/logs
+    command: scheduler
+    networks:
+      - olap_net
+      - oltp_net
+
+# ============================================================
+# BI LAYER — Metabase
+# ============================================================
+
+  metabase:
+    image: metabase/metabase:v0.49.0
+    container_name: bi_metabase
+    restart: unless-stopped
+    depends_on:
+      clickhouse:
+        condition: service_started
+      postgres:
+        condition: service_started
+    environment:
+      MB_DB_TYPE: h2
+      JAVA_OPTS: "-Xmx512m"
+    volumes:
+      - metabase_data:/metabase-data
+    ports:
+      - "3000:3000"
+    networks:
+      - olap_net
+      - oltp_net
+      - admin_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 15
+      start_period: 180s

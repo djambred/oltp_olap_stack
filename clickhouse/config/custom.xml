@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<!-- ClickHouse server config overrides -->
+<!-- CATATAN: setting level user (max_memory_usage, query_profiler_*) TIDAK boleh
+     diletakkan di server config — itu membuat server crash saat startup.
+     Setting tersebut harus masuk ke users.d / profile. -->
+<clickhouse>
+    <!-- Log level -->
+    <logger>
+        <level>warning</level>
+    </logger>
+</clickhouse>
